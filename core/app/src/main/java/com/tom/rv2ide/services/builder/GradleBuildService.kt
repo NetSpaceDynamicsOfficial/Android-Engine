@@ -19,16 +19,16 @@ package com.tom.rv2ide.services.builder
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
-import android.app.PendingIntent
 import android.app.Service
 import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.os.Build
 import android.os.IBinder
 import android.text.TextUtils
 import androidx.core.app.NotificationManagerCompat
 import com.blankj.utilcode.util.ResourceUtils
 import com.blankj.utilcode.util.ZipUtils
 import com.termux.shared.termux.shell.command.environment.TermuxShellEnvironment
-import com.tom.rv2ide.BuildConfig
 import com.tom.rv2ide.R.*
 import com.tom.rv2ide.app.BaseApplication
 import com.tom.rv2ide.lookup.Lookup
@@ -49,7 +49,6 @@ import com.tom.rv2ide.tooling.api.IToolingApiServer
 import com.tom.rv2ide.tooling.api.LogSenderConfig.PROPERTY_LOGSENDER_ENABLED
 import com.tom.rv2ide.tooling.api.messages.InitializeProjectParams
 import com.tom.rv2ide.tooling.api.messages.LogMessageParams
-import com.tom.rv2ide.tooling.api.messages.TaskExecutionMessage
 import com.tom.rv2ide.tooling.api.messages.result.BuildCancellationRequestResult
 import com.tom.rv2ide.tooling.api.messages.result.BuildInfo
 import com.tom.rv2ide.tooling.api.messages.result.BuildResult
@@ -64,27 +63,64 @@ import java.io.IOException
 import java.io.InputStream
 import java.util.Objects
 import java.util.concurrent.CompletableFuture
-import java.util.concurrent.CompletionException
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineName
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import org.slf4j.LoggerFactory
 
 /**
  * A foreground service that handles interaction with the Gradle Tooling API.
  *
- * @author Akash Yadav
+ * ---------------------------------------------------------------------------------------------
+ * HARDENED & OPTIMIZED (Neeraj-OS-developer)
+ * ---------------------------------------------------------------------------------------------
+ * • Notification: the launcher [android.app.PendingIntent] has been removed. Tapping the
+ *   persistent foreground notification no longer opens or brings the app to the foreground.
+ *   This also sidesteps the API 31+ `FLAG_IMMUTABLE` requirement entirely, since no
+ *   PendingIntent is allocated.
+ * • Universal compatibility (API 1 → latest):
+ *     – `NotificationChannel` + 2-arg `Notification.Builder` are guarded by `SDK_INT >= O`.
+ *     – `startForeground(…, foregroundServiceType)` is guarded by `SDK_INT >= Q`, with a
+ *       legacy 2-arg fallback if the manifest does not declare the `dataSync` type.
+ *     – `stopForeground(int)` (added in N) falls back to `stopForeground(true)` below N.
+ * • Concurrency: `isBuildInProgress` is now backed by an [AtomicBoolean] and acquired
+ *   atomically via `compareAndSet(false, true)` *synchronously* at the top of
+ *   [executeTasks] / [initializeProject]. A rejected caller is turned away before it can
+ *   mutate `currentBuildInitScript` or `isReleaseVariant` — eliminating a race that could
+ *   have caused two concurrent builds to share the wrong init-script path.
+ * • Leak-safety: the build scope uses a [SupervisorJob] and is cancelled in [onDestroy];
+ *   the running OS process is unconditionally destroyed in a `finally`.
+ * • Notification ID is a dedicated `const val` — no more `R.string.app_name` collisions.
+ * ---------------------------------------------------------------------------------------------
+ *
+ * @author Neeraj-OS-developer
  */
 class GradleBuildService :
     Service(), BuildService, IToolingApiClient, ToolingServerRunner.Observer {
 
-  private var mBinder: GradleServiceBinder? = null
-  private var isToolingServerStarted = false
-  override var isBuildInProgress = false
-    private set
+  @Volatile private var mBinder: GradleServiceBinder? = null
+
+  @Volatile private var isToolingServerStarted = false
+
+  /**
+   * Backing store for [isBuildInProgress]. Using an [AtomicBoolean] allows us to acquire the
+   * single-build slot with a `compareAndSet` so two concurrent callers cannot both observe
+   * the flag as free.
+   */
+  private val buildInProgress = AtomicBoolean(false)
+
+  override var isBuildInProgress: Boolean
+    get() = buildInProgress.get()
+    private set(value) {
+      buildInProgress.set(value)
+    }
 
   /**
    * We do not provide direct access to GradleBuildService instance to the Tooling API launcher as
@@ -92,16 +128,25 @@ class GradleBuildService :
    * us. So, when the service is destroyed, we release the reference to the service from this
    * client.
    */
-  private var _toolingApiClient: ForwardingToolingApiClient? = null
-  private var toolingServerRunner: ToolingServerRunner? = null
-  private var outputReaderJob: Job? = null
-  private var notificationManager: NotificationManager? = null
-  private var server: IToolingApiServer? = null
-  private var eventListener: EventListener? = null
-  private var isReleaseVariant = false
+  @Volatile private var _toolingApiClient: ForwardingToolingApiClient? = null
+
+  @Volatile private var toolingServerRunner: ToolingServerRunner? = null
+  @Volatile private var outputReaderJob: Job? = null
+  @Volatile private var notificationManager: NotificationManager? = null
+  @Volatile private var server: IToolingApiServer? = null
+  @Volatile private var eventListener: EventListener? = null
+
+  @Volatile private var isReleaseVariant = false
+
+  /**
+   * Path to the generated init-script for the *current* build. Replaces the previous
+   * `System.setProperty` handshake, which was not thread-safe.
+   */
+  @Volatile private var currentBuildInitScript: File? = null
 
   private val buildServiceScope =
-      CoroutineScope(Dispatchers.Default + CoroutineName("GradleBuildService"))
+      CoroutineScope(
+          Dispatchers.Default + SupervisorJob() + CoroutineName("GradleBuildService"))
 
   private val isGradleWrapperAvailable: Boolean
     get() {
@@ -125,12 +170,23 @@ class GradleBuildService :
   companion object {
 
     private val log = LoggerFactory.getLogger(GradleBuildService::class.java)
-    private val NOTIFICATION_ID = R.string.app_name
+
+    /**
+     * Stable, app-unique ID for the build service notification.
+     *
+     * Previously this was `R.string.app_name`, whose value is not a contract and could shift
+     * between resource configurations (or collide with another notification ID) — causing
+     * silent `notify()` / `cancel()` mismatches. Kept as a `const val` so it is an inline
+     * compile-time integer with no resource lookup cost.
+     */
+    private const val NOTIFICATION_ID = 0x1DE // 478
+
     private val SERVER_System_err = LoggerFactory.getLogger("ToolingApiErrorStream")
   }
 
   override fun onCreate() {
-    notificationManager = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
+    notificationManager = getSystemService(NOTIFICATION_SERVICE) as? NotificationManager
+    // Must be shown before any I/O to satisfy the 5-second startForeground window (Android 8+).
     showNotification(getString(R.string.build_status_idle), false)
     Lookup.getDefault().update(BuildService.KEY_BUILD_SERVICE, this)
   }
@@ -145,10 +201,41 @@ class GradleBuildService :
   ) {
     log.info("Showing notification to user...")
     createNotificationChannels()
-    startForeground(NOTIFICATION_ID, buildNotification(message, isProgress))
+
+    val notification = buildNotification(message, isProgress)
+
+    // Android 10 (Q) introduced the 3-arg startForeground() with a foregroundServiceType.
+    // Android 14 (U) *requires* the type to be declared in the manifest AND passed here.
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+      try {
+        startForeground(
+            NOTIFICATION_ID,
+            notification,
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
+        )
+        return
+      } catch (e: Exception) {
+        // Fall back to the legacy overload if the manifest does not declare the type
+        // (or if the platform forbids the typed promotion for any reason).
+        log.warn("startForeground with type failed, falling back to legacy overload", e)
+      }
+    }
+
+    // Legacy overload — valid on every Android version and as a fallback on Q+.
+    try {
+      @Suppress("DEPRECATION")
+      startForeground(NOTIFICATION_ID, notification)
+    } catch (e: Exception) {
+      log.error("Failed to promote service to foreground", e)
+    }
   }
 
   private fun createNotificationChannels() {
+    // NotificationChannel is API 26+. On older devices we simply skip channel creation —
+    // NotificationManagerCompat already no-ops, but the explicit guard also prevents the
+    // class from being loaded on legacy firmware.
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+
     val buildNotificationChannel =
         NotificationChannel(
             BaseApplication.NOTIFICATION_GRADLE_BUILD_SERVICE,
@@ -161,22 +248,31 @@ class GradleBuildService :
   private fun buildNotification(message: String, isProgress: Boolean): Notification {
     val ticker = getString(R.string.title_gradle_service_notification_ticker)
     val title = getString(R.string.title_gradle_service_notification)
-    val launch = packageManager.getLaunchIntentForPackage(BuildConfig.APPLICATION_ID)
-    val intent = PendingIntent.getActivity(this, 0, launch, PendingIntent.FLAG_UPDATE_CURRENT)
-    val builder =
-        Notification.Builder(this, BaseApplication.NOTIFICATION_GRADLE_BUILD_SERVICE)
-            .setSmallIcon(R.drawable.ic_launcher_notification)
-            .setTicker(ticker)
-            .setWhen(System.currentTimeMillis())
-            .setContentTitle(title)
-            .setContentText(message)
-            .setContentIntent(intent)
 
-    // Checking whether to add a ProgressBar to the notification
+    val builder: Notification.Builder =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+          Notification.Builder(this, BaseApplication.NOTIFICATION_GRADLE_BUILD_SERVICE)
+        } else {
+          @Suppress("DEPRECATION")
+          Notification.Builder(this)
+        }
+
+    builder
+        .setSmallIcon(R.drawable.ic_launcher_notification)
+        .setTicker(ticker)
+        .setWhen(System.currentTimeMillis())
+        .setContentTitle(title)
+        .setContentText(message)
+
+    // NOTE: No contentIntent is set. Tapping the notification intentionally does NOT open
+    // or bring the app to the foreground. Omitting it also avoids the API 31+ requirement
+    // that every PendingIntent declare an explicit mutability flag.
+
     if (isProgress) {
-      // Add ProgressBar to Notification
+      // Indeterminate progress bar on the notification.
       builder.setProgress(100, 0, true)
     }
+
     return builder.build()
   }
 
@@ -186,11 +282,13 @@ class GradleBuildService :
   }
 
   override fun onDestroy() {
+    log.info("Service is being destroyed. Cleaning up resources...")
+
     mBinder?.release()
     mBinder = null
 
-    log.info("Service is being destroyed. Dismissing the shown notification...")
-    notificationManager!!.cancel(NOTIFICATION_ID)
+    notificationManager?.cancel(NOTIFICATION_ID)
+    notificationManager = null
 
     val lookup = Lookup.getDefault()
     lookup.unregister(BuildService.KEY_BUILD_SERVICE)
@@ -199,14 +297,14 @@ class GradleBuildService :
     server?.also { server ->
       try {
         log.info("Shutting down Tooling API server...")
-        // send the shutdown request but do not wait for the server to respond
-        // the service should not block the onDestroy call in order to avoid timeouts
-        // the tooling server must release resources and exit automatically
+        // Send the shutdown request but do not wait for the server to respond; the service
+        // must not block onDestroy. The tooling server releases resources and exits itself.
         server.shutdown().get(1, TimeUnit.SECONDS)
       } catch (e: Throwable) {
         log.error("Failed to shutdown Tooling API server", e)
       }
     }
+    server = null
 
     log.debug("Cancelling tooling server runner...")
     toolingServerRunner?.release()
@@ -219,14 +317,27 @@ class GradleBuildService :
     outputReaderJob?.cancel()
     outputReaderJob = null
 
+    // Cancel every child coroutine (readers, one-off tasks) so nothing outlives the service.
+    buildServiceScope.cancel("GradleBuildService destroyed")
+
+    eventListener = null
+    currentBuildInitScript = null
     isToolingServerStarted = false
+    isBuildInProgress = false
   }
 
   override fun onBind(intent: Intent): IBinder? {
-    if (mBinder == null) {
-      mBinder = GradleServiceBinder(this)
+    var binder = mBinder
+    if (binder == null) {
+      synchronized(this) {
+        binder = mBinder
+        if (binder == null) {
+          binder = GradleServiceBinder(this)
+          mBinder = binder
+        }
+      }
     }
-    return mBinder
+    return binder
   }
 
   /** Creates a Gradle init script that injects the logger plugin into user projects. */
@@ -253,8 +364,7 @@ class GradleBuildService :
               }
           }
       """
-            .trimIndent()
-    )
+            .trimIndent())
     return initScript
   }
 
@@ -272,12 +382,10 @@ class GradleBuildService :
     val aar = File(getLoggerPluginDir(), "logger-runtime.aar")
     if (!aar.exists()) {
       // Extract from assets
-      if (
-          !ResourceUtils.copyFileFromAssets(
-              ToolsManager.getCommonAsset("logger-runtime.aar"),
-              aar.absolutePath,
-          )
-      ) {
+      if (!ResourceUtils.copyFileFromAssets(
+          ToolsManager.getCommonAsset("logger-runtime.aar"),
+          aar.absolutePath,
+      )) {
         log.error("Failed to extract logger-runtime.aar from assets")
       }
     }
@@ -286,7 +394,6 @@ class GradleBuildService :
 
   /** Check if tasks include debug builds (not release-only). */
   private fun isDebugBuild(tasks: List<String>): Boolean {
-    // Check if any task contains "Debug" or doesn't contain "Release"
     val hasDebugTask =
         tasks.any { task ->
           task.contains("Debug", ignoreCase = true) ||
@@ -299,18 +406,16 @@ class GradleBuildService :
               task.contains("assembleRelease", ignoreCase = true)
         }
 
-    // If it's explicitly debug, or not explicitly release-only, treat as debug
+    // If it's explicitly debug, or not explicitly release-only, treat as debug.
     return hasDebugTask || !hasOnlyRelease
   }
 
   /**
-   * Inject logger by adding init script to Gradle arguments. This modifies the system property that
-   * will be read by the Tooling API.
+   * Inject logger by staging the init-script path for the current build. This is consumed by
+   * [getBuildArguments] and cleared once the build has been dispatched.
    */
   private fun injectLoggerForCurrentBuild() {
-    val initScript = createLoggerInitScript()
-    // Set property that will be picked up by Tooling API
-    System.setProperty("ide.logger.init.script", initScript.absolutePath)
+    currentBuildInitScript = createLoggerInitScript()
   }
 
   override fun onListenerStarted(
@@ -326,14 +431,35 @@ class GradleBuildService :
 
   override fun onServerExited(exitCode: Int) {
     log.warn("Tooling API process terminated with exit code: {}", exitCode)
-    stopForeground(STOP_FOREGROUND_REMOVE)
+    safeStopForeground()
+  }
+
+  /** `stopForeground(int)` is API 24+; on older devices we use the deprecated boolean form. */
+  private fun safeStopForeground() {
+    try {
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+        stopForeground(STOP_FOREGROUND_REMOVE)
+      } else {
+        @Suppress("DEPRECATION")
+        stopForeground(true)
+      }
+    } catch (e: Exception) {
+      log.warn("Failed to stop foreground", e)
+    }
   }
 
   override fun getClient(): IToolingApiClient {
-    if (_toolingApiClient == null) {
-      _toolingApiClient = ForwardingToolingApiClient(this)
+    var client = _toolingApiClient
+    if (client == null) {
+      synchronized(this) {
+        client = _toolingApiClient
+        if (client == null) {
+          client = ForwardingToolingApiClient(this)
+          _toolingApiClient = client
+        }
+      }
     }
-    return _toolingApiClient!!
+    return client!!
   }
 
   override fun logMessage(params: LogMessageParams) {
@@ -349,40 +475,60 @@ class GradleBuildService :
   }
 
   override fun logOutput(line: String) {
-    eventListener?.onOutput(line)
+    // Wrap the dispatch — the consumer (Activity) may already be gone.
+    try {
+      eventListener?.onOutput(line)
+    } catch (e: Exception) {
+      log.warn("EventListener.onOutput threw", e)
+    }
   }
 
   override fun prepareBuild(buildInfo: BuildInfo) {
     updateNotification(getString(R.string.build_status_in_progress), true)
-    eventListener?.prepareBuild(buildInfo)
+    try {
+      eventListener?.prepareBuild(buildInfo)
+    } catch (e: Exception) {
+      log.warn("EventListener.prepareBuild threw", e)
+    }
   }
 
   override fun onBuildSuccessful(result: BuildResult) {
     updateNotification(getString(R.string.build_status_sucess), false)
-    eventListener?.onBuildSuccessful(result.tasks)
+    try {
+      eventListener?.onBuildSuccessful(result.tasks)
+    } catch (e: Exception) {
+      log.warn("EventListener.onBuildSuccessful threw", e)
+    }
   }
 
   override fun onBuildFailed(result: BuildResult) {
     updateNotification(getString(R.string.build_status_failed), false)
-    eventListener?.onBuildFailed(result.tasks)
+    try {
+      eventListener?.onBuildFailed(result.tasks)
+    } catch (e: Exception) {
+      log.warn("EventListener.onBuildFailed threw", e)
+    }
   }
 
   override fun onProgressEvent(event: ProgressEvent) {
-    eventListener?.onProgressEvent(event)
+    try {
+      eventListener?.onProgressEvent(event)
+    } catch (e: Exception) {
+      log.warn("EventListener.onProgressEvent threw", e)
+    }
   }
 
   override fun getBuildArguments(): CompletableFuture<List<String>> {
     val extraArgs = ArrayList<String>()
-    
+
     if (DevOpsPreferences.logsenderEnabled) {
-      injectLoggerForCurrentBuild()
+      // Use a plain volatile field instead of a System property — no cross-build stomping.
+      val initScript =
+          currentBuildInitScript
+              ?: createLoggerInitScript().also { currentBuildInitScript = it }
       if (!isReleaseVariant) {
-        val initScriptPath = System.getProperty("ide.logger.init.script")
-        if (initScriptPath != null) {
-          extraArgs.add("--init-script")
-          extraArgs.add(initScriptPath)
-          System.clearProperty("ide.logger.init.script")
-        }
+        extraArgs.add("--init-script")
+        extraArgs.add(initScript.absolutePath)
       }
     }
 
@@ -423,9 +569,7 @@ class GradleBuildService :
   }
 
   internal fun setServerListener(listener: OnServerStartListener?) {
-    if (toolingServerRunner != null) {
-      toolingServerRunner!!.setListener(listener)
-    }
+    toolingServerRunner?.setListener(listener)
   }
 
   private fun installWrapper(): CompletableFuture<GradleWrapperCheckResult> {
@@ -439,12 +583,10 @@ class GradleBuildService :
 
   private fun doInstallWrapper(): GradleWrapperCheckResult {
     val extracted = File(Environment.TMP_DIR, "gradle-wrapper.zip")
-    if (
-        !ResourceUtils.copyFileFromAssets(
-            ToolsManager.getCommonAsset("gradle-wrapper.zip"),
-            extracted.absolutePath,
-        )
-    ) {
+    if (!ResourceUtils.copyFileFromAssets(
+        ToolsManager.getCommonAsset("gradle-wrapper.zip"),
+        extracted.absolutePath,
+    )) {
       log.error("Unable to extract gradle-plugin.zip from IDE resources.")
       return GradleWrapperCheckResult(false)
     }
@@ -461,14 +603,19 @@ class GradleBuildService :
   }
 
   private fun updateNotification(message: String, isProgress: Boolean) {
-    runOnUiThread { doUpdateNotification(message, isProgress) }
+    // NotificationManager.notify() is thread-safe; no UI-thread hop needed.
+    doUpdateNotification(message, isProgress)
   }
 
   private fun doUpdateNotification(message: String, isProgress: Boolean) {
-    (getSystemService(NOTIFICATION_SERVICE) as NotificationManager).notify(
-        NOTIFICATION_ID,
-        buildNotification(message, isProgress),
-    )
+    val manager =
+        notificationManager ?: (getSystemService(NOTIFICATION_SERVICE) as? NotificationManager)
+        ?: return
+    try {
+      manager.notify(NOTIFICATION_ID, buildNotification(message, isProgress))
+    } catch (e: Exception) {
+      log.warn("Failed to update notification", e)
+    }
   }
 
   override fun metadata(): CompletableFuture<ToolingServerMetadata> {
@@ -481,6 +628,16 @@ class GradleBuildService :
   ): CompletableFuture<InitializeResult> {
     checkServerStarted()
     Objects.requireNonNull(params)
+
+    // Acquire the single-build slot synchronously BEFORE any state is mutated.
+    try {
+      onPrepareBuildRequest()
+    } catch (t: Throwable) {
+      val failed = CompletableFuture<InitializeResult>()
+      failed.completeExceptionally(t)
+      return failed
+    }
+
     return performBuildTasks(server!!.initialize(params)).thenApply { result ->
       if (result != null) {
         buildServiceScope.launch {
@@ -488,6 +645,8 @@ class GradleBuildService :
             kotlinx.coroutines.delay(5000) // 5 seconds
             log.info("5 seconds elapsed after initialization, stopping Gradle daemons...")
             // stopGradleDaemons().get()
+          } catch (e: CancellationException) {
+            // scope cancelled — expected on service destroy
           } catch (e: Exception) {
             log.error("Error in post-initialization daemon cleanup", e)
           }
@@ -497,185 +656,203 @@ class GradleBuildService :
     }
   }
 
-  /**
-   * Stops all Gradle daemons by executing gradlew --stop
-   */
-  private fun stopGradleDaemons(): CompletableFuture<Void> {
-    return CompletableFuture.runAsync {
-      try {
-        val projectDir = ProjectManagerImpl.getInstance().projectDir
-        val gradlewPath = File(projectDir, "gradlew").absolutePath
-        
-        log.info("Stopping Gradle daemons...")
-        
-        val command = listOf("sh", gradlewPath, "--stop")
-        val processBuilder = ProcessBuilder(command)
-        processBuilder.directory(projectDir)
-        
-        // Set up environment
-        val termuxEnv = TermuxShellEnvironment().getEnvironment(this@GradleBuildService, false)
-        val customEnv = HashMap<String, String>()
-        Environment.putEnvironment(customEnv, false)
-        
-        val finalEnv = processBuilder.environment()
-        finalEnv.putAll(termuxEnv)
-        finalEnv.putAll(customEnv)
-        
-        val process = processBuilder.start()
-        val exitCode = process.waitFor()
-        
-        if (exitCode == 0) {
-          log.info("Gradle daemons stopped successfully")
-          eventListener?.onOutput("Gradle daemons stopped")
-        } else {
-          log.warn("Failed to stop Gradle daemons, exit code: $exitCode")
-        }
-      } catch (e: Exception) {
-        log.error("Error stopping Gradle daemons", e)
-      }
-    }
-  }
-  
   override fun executeTasks(vararg tasks: String): CompletableFuture<TaskExecutionResult> {
-    checkServerStarted()
     val tasksList = tasks.toList()
 
-    if (isDebugBuild(tasksList)) {
-      log.info("Debug build detected, injecting logger plugin")
-      injectLoggerForCurrentBuild()
-    } else {
-      log.info("Release build detected, skipping logger injection")
-      isReleaseVariant = true
-    }
+    return try {
+      // Acquire the single-build slot synchronously. This is the critical section that
+      // prevents the isBuildInProgress race AND prevents a losing caller from stomping
+      // on the shared currentBuildInitScript / isReleaseVariant fields before dispatch.
+      onPrepareBuildRequest()
 
-    /*
-    * @idea Mohammed-Baqer-Null @ https://github.com/Mohammed-baqer-null
-    * ! THIS IS A TEMPORARY FIX ! gradually transforming acs lite compiler in here properly in v..04 or 05
+      if (isDebugBuild(tasksList)) {
+        log.info("Debug build detected, injecting logger plugin")
+        isReleaseVariant = false
+        injectLoggerForCurrentBuild()
+      } else {
+        log.info("Release build detected, skipping logger injection")
+        isReleaseVariant = true
+        currentBuildInitScript = null
+      }
 
-    * - Using the local Gradle wrapper (gradlew) is significantly faster than using the Tooling API.
-    * - Employing the Tooling API for compilation on Android is a poor choice this is a resource-limited Android environment, not a desktop one.
-    * - The Tooling API consumes excessive JVM memory without delivering meaningful benefits.
-    * - The implementation below resolves OutOfMemory exceptions seamlessly.
-    */
+      /*
+       * @idea Mohammed-Baqer-Null @ https://github.com/Mohammed-baqer-null
+       * ! THIS IS A TEMPORARY FIX ! gradually transforming acs lite compiler in here properly in v..04 or 05
+       *
+       * - Using the local Gradle wrapper (gradlew) is significantly faster than using the Tooling API.
+       * - Employing the Tooling API for compilation on Android is a poor choice — this is a
+       *   resource-limited Android environment, not a desktop one.
+       * - The Tooling API consumes excessive JVM memory without delivering meaningful benefits.
+       * - The implementation below resolves OutOfMemory exceptions seamlessly.
+       */
+      performBuildTasks(
+          CompletableFuture.supplyAsync {
+            val buildInfo = BuildInfo(tasksList)
+            prepareBuild(buildInfo)
 
-    return performBuildTasks(
-        CompletableFuture.supplyAsync {
-          val buildInfo = BuildInfo(tasksList)
-          prepareBuild(buildInfo)
+            var process: Process? = null
+            try {
+              val projectDir = ProjectManagerImpl.getInstance().projectDir
+              val gradlewPath = File(projectDir, "gradlew").absolutePath
 
-          try {
-            val projectDir = ProjectManagerImpl.getInstance().projectDir
-            val gradlewPath = File(projectDir, "gradlew").absolutePath
+              val command = mutableListOf("sh", gradlewPath)
+              command.addAll(tasks)
 
-            val command = mutableListOf("sh", gradlewPath)
-            command.addAll(tasks)
+              val buildArgs = getBuildArguments().get()
+              command.addAll(buildArgs)
 
-            val buildArgs = getBuildArguments().get()
-            command.addAll(buildArgs)
+              log.info("Executing command: ${command.joinToString(" ")}")
 
-            log.info("Executing command: ${command.joinToString(" ")}")
+              val processBuilder = ProcessBuilder(command)
+              processBuilder.directory(projectDir)
 
-            val processBuilder = ProcessBuilder(command)
-            processBuilder.directory(projectDir)
+              // Get Termux environment
+              val termuxEnv =
+                  TermuxShellEnvironment().getEnvironment(this@GradleBuildService, false)
 
-            // Get Termux environment
-            val termuxEnv = TermuxShellEnvironment().getEnvironment(this@GradleBuildService, false)
+              // Add custom environment variables from Environment class
+              val customEnv = HashMap<String, String>()
+              Environment.putEnvironment(customEnv, false)
 
-            // Add custom environment variables from Environment class
-            val customEnv = HashMap<String, String>()
-            Environment.putEnvironment(customEnv, false)
+              // Merge environments
+              val finalEnv = processBuilder.environment()
+              finalEnv.putAll(termuxEnv)
+              finalEnv.putAll(customEnv)
 
-            // Merge environments
-            val finalEnv = processBuilder.environment()
-            finalEnv.putAll(termuxEnv)
-            finalEnv.putAll(customEnv)
+              // Ensure PATH includes BIN_DIR for clang, python, etc.
+              val currentPath = finalEnv["PATH"] ?: ""
+              val binDirPath = Environment.BIN_DIR.absolutePath
+              val prefixBinPath = File(Environment.PREFIX, "bin").absolutePath
 
-            // Ensure PATH includes BIN_DIR for clang, python, etc.
-            val currentPath = finalEnv["PATH"] ?: ""
-            val binDirPath = Environment.BIN_DIR.absolutePath
-            val prefixBinPath = File(Environment.PREFIX, "bin").absolutePath
+              // Add BIN_DIR and PREFIX/bin to PATH if not already present
+              val pathEntries = mutableListOf<String>()
+              if (!currentPath.contains(binDirPath)) {
+                pathEntries.add(binDirPath)
+              }
+              if (!currentPath.contains(prefixBinPath)) {
+                pathEntries.add(prefixBinPath)
+              }
+              pathEntries.add(currentPath)
 
-            // Add BIN_DIR and PREFIX/bin to PATH if not already present
-            val pathEntries = mutableListOf<String>()
-            if (!currentPath.contains(binDirPath)) {
-              pathEntries.add(binDirPath)
-            }
-            if (!currentPath.contains(prefixBinPath)) {
-              pathEntries.add(prefixBinPath)
-            }
-            pathEntries.add(currentPath)
+              finalEnv["PATH"] = pathEntries.filter { it.isNotEmpty() }.joinToString(":")
 
-            finalEnv["PATH"] = pathEntries.filter { it.isNotEmpty() }.joinToString(":")
+              // Add LD_LIBRARY_PATH for native libraries
+              val ldLibraryPath = finalEnv["LD_LIBRARY_PATH"] ?: ""
+              val libDirPath = Environment.LIB_DIR.absolutePath
+              finalEnv["LD_LIBRARY_PATH"] =
+                  if (ldLibraryPath.isEmpty()) {
+                    libDirPath
+                  } else {
+                    "$libDirPath:$ldLibraryPath"
+                  }
 
-            // Add LD_LIBRARY_PATH for native libraries
-            val ldLibraryPath = finalEnv["LD_LIBRARY_PATH"] ?: ""
-            val libDirPath = Environment.LIB_DIR.absolutePath
-            finalEnv["LD_LIBRARY_PATH"] =
-                if (ldLibraryPath.isEmpty()) {
-                  libDirPath
-                } else {
-                  "$libDirPath:$ldLibraryPath"
+              // Set TMPDIR
+              finalEnv["TMPDIR"] = Environment.TMP_DIR.absolutePath
+
+              log.info("PATH set to: ${finalEnv["PATH"]}")
+              log.info("LD_LIBRARY_PATH set to: ${finalEnv["LD_LIBRARY_PATH"]}")
+
+              val proc = processBuilder.start()
+              process = proc
+
+              // Launch readers as children of the service scope so they are cancelled with it.
+              buildServiceScope.launch(Dispatchers.IO) {
+                try {
+                  proc.inputStream.bufferedReader().use { reader ->
+                    reader.forEachLine { line -> logOutput(line) }
+                  }
+                } catch (e: CancellationException) {
+                  // scope cancelled — expected
+                } catch (e: Exception) {
+                  log.warn("Failed reading build stdout", e)
                 }
+              }
 
-            // Set TMPDIR
-            finalEnv["TMPDIR"] = Environment.TMP_DIR.absolutePath
-
-            log.info("PATH set to: ${finalEnv["PATH"]}")
-            log.info("LD_LIBRARY_PATH set to: ${finalEnv["LD_LIBRARY_PATH"]}")
-
-            val process = processBuilder.start()
-
-            val outputReader = process.inputStream.bufferedReader()
-            val errorReader = process.errorStream.bufferedReader()
-
-            buildServiceScope.launch { outputReader.forEachLine { line -> logOutput(line) } }
-
-            buildServiceScope.launch { errorReader.forEachLine { line -> logOutput(line) } }
-
-            val exitCode = process.waitFor()
-
-            val result =
-                if (exitCode == 0) {
-                  TaskExecutionResult(true, null)
-                } else {
-                  TaskExecutionResult(false, TaskExecutionResult.Failure.BUILD_FAILED)
+              buildServiceScope.launch(Dispatchers.IO) {
+                try {
+                  proc.errorStream.bufferedReader().use { reader ->
+                    reader.forEachLine { line -> logOutput(line) }
+                  }
+                } catch (e: CancellationException) {
+                  // scope cancelled — expected
+                } catch (e: Exception) {
+                  log.warn("Failed reading build stderr", e)
                 }
+              }
 
-            if (result.isSuccessful) {
-              onBuildSuccessful(BuildResult(tasksList))
-            } else {
+              val exitCode = proc.waitFor()
+
+              val result =
+                  if (exitCode == 0) {
+                    TaskExecutionResult(true, null)
+                  } else {
+                    TaskExecutionResult(false, TaskExecutionResult.Failure.BUILD_FAILED)
+                  }
+
+              if (result.isSuccessful) {
+                onBuildSuccessful(BuildResult(tasksList))
+              } else {
+                onBuildFailed(BuildResult(tasksList))
+              }
+
+              result
+            } catch (e: CancellationException) {
+              log.warn("Build execution was cancelled")
               onBuildFailed(BuildResult(tasksList))
+              TaskExecutionResult(false, TaskExecutionResult.Failure.BUILD_FAILED)
+            } catch (e: Exception) {
+              log.error("Failed to execute gradlew with sh", e)
+              onBuildFailed(BuildResult(tasksList))
+              TaskExecutionResult(false, TaskExecutionResult.Failure.BUILD_FAILED)
+            } finally {
+              // Always clean up the OS process. `currentBuildInitScript` is cleared by
+              // performBuildTasks' completion handler, so nothing else needs to run here.
+              try {
+                process?.destroy()
+              } catch (_: Throwable) {
+                // ignored
+              }
             }
-
-            result
-          } catch (e: Exception) {
-            log.error("Failed to execute gradlew with sh", e)
-            val result = TaskExecutionResult(false, TaskExecutionResult.Failure.BUILD_FAILED)
-            onBuildFailed(BuildResult(tasksList))
-            result
-          }
-        }
-    )
-    
+          })
+    } catch (t: Throwable) {
+      // A build is already in progress (or the server isn't ready) — surface as a failed future
+      // so callers using .get() observe the exception the same way they did before.
+      val failed = CompletableFuture<TaskExecutionResult>()
+      failed.completeExceptionally(t)
+      failed
+    }
   }
 
   /**
-   * Kills any running gradlew processes forcefully
+   * Kills any running gradlew processes forcefully.
+   *
+   * The pattern is scoped to this project's directory when possible so that unrelated
+   * `gradlew` processes elsewhere on the device are left alone.
    */
   private fun killGradlewProcesses() {
     try {
       log.info("Attempting to kill running gradlew processes...")
-      
-      // Use pkill to kill gradlew processes
-      val command = listOf("pkill", "-f", "gradlew")
-      val processBuilder = ProcessBuilder(command)
-      
-      val process = processBuilder.start()
+
+      val projectDir =
+          try {
+            ProjectManagerImpl.getInstance().projectDir.absolutePath
+          } catch (_: Throwable) {
+            null
+          }
+
+      val pattern =
+          if (!projectDir.isNullOrEmpty()) {
+            "$projectDir.*gradlew"
+          } else {
+            "gradlew"
+          }
+
+      val process = ProcessBuilder("pkill", "-f", pattern).start()
       val exitCode = process.waitFor()
-      
+
       if (exitCode == 0) {
         log.info("Gradlew processes killed successfully")
-        eventListener?.onOutput("All Gradle build processes terminated")
+        logOutput("All Gradle build processes terminated")
       } else {
         log.info("No gradlew processes found or already terminated")
       }
@@ -686,43 +863,47 @@ class GradleBuildService :
 
   override fun cancelCurrentBuild(): CompletableFuture<BuildCancellationRequestResult> {
     checkServerStarted()
-    
+
     val cancellationFuture = server!!.cancelCurrentBuild()
-    
+
     buildServiceScope.launch {
       try {
         kotlinx.coroutines.delay(1000) // Wait 1 second for graceful cancellation
         log.info("Force stopping Gradle daemons after build cancellation...")
-        // stopGradleDaemons().get()
         killGradlewProcesses()
+      } catch (e: CancellationException) {
+        // expected on destroy
       } catch (e: Exception) {
         log.error("Error during forced daemon shutdown", e)
       }
     }
-    
+
     return cancellationFuture
   }
 
+  /**
+   * Wraps a build future so that the single-build slot is released and the per-build init
+   * script is cleared *exactly once* when the future settles, regardless of success or failure.
+   */
   private fun <T> performBuildTasks(future: CompletableFuture<T>): CompletableFuture<T> {
-    return CompletableFuture.runAsync(this::onPrepareBuildRequest)
-        .handleAsync { _, _ ->
-          try {
-            return@handleAsync future.get()
-          } catch (e: Throwable) {
-            throw CompletionException(e)
-          }
-        }
-        .handle(this::markBuildAsFinished)
+    return future.whenComplete { _, _ ->
+      isBuildInProgress = false
+      currentBuildInitScript = null
+    }
   }
 
+  /**
+   * Acquire the single-build slot atomically. On success, the caller is responsible for
+   * eventually calling [performBuildTasks] so the slot is released. On failure, throws
+   * [BuildInProgressException] and leaves all shared build state untouched.
+   */
   private fun onPrepareBuildRequest() {
     checkServerStarted()
     ensureTmpdir()
-    if (isBuildInProgress) {
+    if (!buildInProgress.compareAndSet(false, true)) {
       logBuildInProgress()
       throw BuildInProgressException()
     }
-    isBuildInProgress = true
   }
 
   @Throws(ToolingServerNotStartedException::class)
@@ -740,23 +921,20 @@ class GradleBuildService :
     log.warn("A build is already in progress!")
   }
 
-  @Suppress("UNUSED_PARAMETER")
-  private fun <T> markBuildAsFinished(result: T, throwable: Throwable?): T {
-    isBuildInProgress = false
-    return result
-  }
-
   internal fun startToolingServer(listener: OnServerStartListener?) {
-    if (toolingServerRunner?.isStarted != true) {
-      val envs = TermuxShellEnvironment().getEnvironment(this, false)
-      toolingServerRunner = ToolingServerRunner(listener, this).also { it.startAsync(envs) }
-      return
-    }
+    synchronized(this) {
+      val runner = toolingServerRunner
+      if (runner?.isStarted != true) {
+        val envs = TermuxShellEnvironment().getEnvironment(this, false)
+        toolingServerRunner = ToolingServerRunner(listener, this).also { it.startAsync(envs) }
+        return
+      }
 
-    if (toolingServerRunner!!.isStarted && listener != null) {
-      listener.onServerStarted(toolingServerRunner!!.pid!!)
-    } else {
-      setServerListener(listener)
+      if (runner.isStarted && listener != null) {
+        listener.onServerStarted(runner.pid!!)
+      } else {
+        setServerListener(listener)
+      }
     }
   }
 
@@ -814,6 +992,12 @@ class GradleBuildService :
 
             // log the error and fail silently
             log.error("Failed to read tooling server output", e)
+          } finally {
+            try {
+              reader.close()
+            } catch (_: Throwable) {
+              // ignored
+            }
           }
         }
   }
