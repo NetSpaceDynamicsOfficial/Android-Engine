@@ -1,6 +1,6 @@
 /**
- * original author: Akash Yadav modified version by Mohammed-baqer-null @
- * https://github.com/Mohammed-baqer-null
+ * original author: Neeraj-OS-developer modified version by Neeraj-OS-developer @
+ * https://github.com/Neeraj-OS-developer
  * - NDK Support
  */
 
