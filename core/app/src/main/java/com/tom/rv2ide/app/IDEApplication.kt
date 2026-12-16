@@ -14,15 +14,20 @@
  * You should have received a copy of the GNU General Public License
  * along with AndroidIDE.  If not, see <https://www.gnu.org/licenses/>.
  *
+ * author Neeraj-OS-Developer
+ *
  */
 
 package com.tom.rv2ide.app
 
+import android.app.Activity
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.os.Bundle
 import android.os.StrictMode
 import android.util.Log
+import android.view.WindowManager
 import androidx.appcompat.app.AppCompatDelegate
 import androidx.core.os.LocaleListCompat
 import androidx.lifecycle.Observer
@@ -112,6 +117,27 @@ class IDEApplication : TermuxApplication() {
 
     super.onCreate()
 
+    // Keep the screen on globally for all activities while the app is running
+    registerActivityLifecycleCallbacks(
+        object : ActivityLifecycleCallbacks {
+          override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) {}
+
+          override fun onActivityStarted(activity: Activity) {}
+
+          override fun onActivityResumed(activity: Activity) {
+            activity.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+          }
+
+          override fun onActivityPaused(activity: Activity) {}
+
+          override fun onActivityStopped(activity: Activity) {}
+
+          override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) {}
+
+          override fun onActivityDestroyed(activity: Activity) {}
+        }
+    )
+
     if (GeneralPreferences.snowfallOverlay && isSnowfallSeasonActive()) {
       SeasonalEffects.init(this)
       SeasonalEffects.enableChristmas()
@@ -173,7 +199,7 @@ class IDEApplication : TermuxApplication() {
     if (!version.startsWith('v')) {
       version = "v${version}"
     }
-    intent.data = Uri.parse("https://github.com/Neeraj-OS-Developer/android-code-studio/releases/tag/${version}")
+    intent.data = Uri.parse("${BuildInfo.REPO_URL}/releases/tag/${version}")
     intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
     try {
       startActivity(intent)
