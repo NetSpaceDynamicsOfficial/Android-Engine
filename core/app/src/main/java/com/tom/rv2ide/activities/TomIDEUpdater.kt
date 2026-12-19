@@ -43,7 +43,7 @@ class TomIDEUpdater(private val context: Context) {
   companion object {
     private const val TAG = "TomIDEUpdater"
     private const val UPDATE_JSON_URL =
-        "https://raw.githubusercontent.com/Neeraj-OS-Developer/android-code-studio/refs/heads/dev/updater.json"
+        "https://raw.githubusercontent.com/NetSpaceDynamicsOfficial/Android-Engine/refs/heads/dev/updaters.json"
     private const val DOWNLOAD_NOTIFICATION_ID = 1001
   }
 
