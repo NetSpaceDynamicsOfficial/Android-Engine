@@ -89,12 +89,10 @@ Contributions make the open-source community an amazing place to learn, inspire,
 
 
 ```
-$  sdkmanager "platforms;android-37" "build-tools;37.0.0"
-
+sdkmanager "platforms;android-37" "build-tools;37.0.0"
 ```
 ```
-$  pkg install openjdk-21
-
+pkg install openjdk-21
 ```
 
 
