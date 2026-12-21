@@ -28,6 +28,12 @@ import java.io.File
  * @author Akash Yadav
  */
 enum class FileExtension(val extension: String, @DrawableRes val icon: Int) {
+
+
+  HTML("html", R.drawable.ic_language_html),
+  CSS("css", R.drawable.ic_language_css),
+  JAVASCRIPT("javascript", R.drawable.ic_language_javascript),
+  JKS("jks", R.drawable.ic_language_key),
   JAVA("java", R.drawable.ic_language_java),
   JAR("jar", R.drawable.ic_language_java),
   KT("kt", R.drawable.ic_language_kotlin),
