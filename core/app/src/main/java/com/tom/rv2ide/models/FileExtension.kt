@@ -64,7 +64,7 @@ enum class FileExtension(val extension: String, @DrawableRes val icon: Int) {
   // Directory entries — extension is intentionally "" so forExtension() never matches them.
   // Matching is done by folder name (case-insensitive) inside Factory.forFile().
   DIRECTORY("", R.drawable.ic_folder),
-  DIR_APP("", R.drawable.ic_language_android),
+  DIR_APP("", R.drawable.ic_folder),
   DIR_SRC("", R.drawable.ic_folder),
   DIR_RES("", R.drawable.ic_folder),
   DIR_JAVA("", R.drawable.ic_folder),
