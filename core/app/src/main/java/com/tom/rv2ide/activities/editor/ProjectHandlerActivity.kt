@@ -461,15 +461,15 @@ fun initializeProject(buildVariants: Map<String, String>) {
 
   protected fun onGradleBuildServiceConnected(service: GradleBuildService) {
     log.info("Connected to Gradle build service")
+    log.info("👋✨")
+    log.info(" _   _          ____  ")
+    log.info("| \\ | |        / ___| ")
+    log.info("|  \\| |  ____  \\___ \\ ")
+    log.info("| |\\  | |____|  ___) |")
+    log.info("|_| \\_|        |____/ ")
+    log.info("                      ")
+    log.info("N-S Tooling API Revision 1.0".   )
 
-    log.info("👋✨", "")
-    log.info("    _    ____ ____      ")
-    log.info("   / \\  / ___/ ___|   ")
-    log.info("  / _ \\| |   \\___ \\  ")
-    log.info(" / ___ \\ |___ ___) |   ")
-    log.info("/_/   \\_\\____|____/   ")
-    log.info("                        ")
-    log.info("ACS Tooling API Revision 1.0            ")
 
     buildServiceConnection.onConnected = null
     editorViewModel.isBoundToBuildSerice = true
