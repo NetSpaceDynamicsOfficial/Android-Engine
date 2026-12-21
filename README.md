@@ -87,15 +87,16 @@ Contributions make the open-source community an amazing place to learn, inspire,
 4. Push to the Branch
 5. Open a Pull Request
 
-'''
-$  pkg install openjdk-21
 
-'''
-
-'''
+```
 $  sdkmanager "platforms;android-37" "build-tools;37.0.0"
 
-'''
+```
+```
+$  pkg install openjdk-21
+
+```
+
 
 ---
 
