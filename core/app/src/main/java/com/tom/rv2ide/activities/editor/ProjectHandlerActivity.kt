@@ -461,6 +461,7 @@ fun initializeProject(buildVariants: Map<String, String>) {
 
   protected fun onGradleBuildServiceConnected(service: GradleBuildService) {
     log.info("Connected to Gradle build service")
+
     log.info("👋✨")
     log.info(" _   _          ____  ")
     log.info("| \\ | |        / ___| ")
@@ -468,7 +469,7 @@ fun initializeProject(buildVariants: Map<String, String>) {
     log.info("| |\\  | |____|  ___) |")
     log.info("|_| \\_|        |____/ ")
     log.info("                      ")
-    log.info("N-S Tooling API Revision 1.0".   )
+    log.info("NSD Tooling API Revision 1.0")
 
 
     buildServiceConnection.onConnected = null
