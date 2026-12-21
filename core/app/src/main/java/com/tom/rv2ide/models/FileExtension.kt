@@ -60,8 +60,21 @@ enum class FileExtension(val extension: String, @DrawableRes val icon: Int) {
   CPP("cpp", R.drawable.ic_language_cpp),
   H("h", R.drawable.ic_language_cpp),
   BAT("bat", R.drawable.ic_terminal),
+
+  // Directory entries — extension is intentionally "" so forExtension() never matches them.
+  // Matching is done by folder name (case-insensitive) inside Factory.forFile().
   DIRECTORY("", R.drawable.ic_folder),
-  APP_DIRECTORY("", R.drawable.ic_language_android),
+  DIR_APP("", R.drawable.ic_language_android),
+  DIR_SRC("", R.drawable.ic_folder),
+  DIR_RES("", R.drawable.ic_folder),
+  DIR_JAVA("", R.drawable.ic_folder),
+  DIR_KOTLIN("", R.drawable.ic_folder),
+  DIR_GRADLE("", R.drawable.ic_folder),
+  DIR_ASSETS("", R.drawable.ic_folder),
+  DIR_LIBS("", R.drawable.ic_folder),
+  DIR_BUILD("", R.drawable.ic_folder),
+  DIR_DRAWABLE("", R.drawable.ic_folder),
+
   ZIP("zip", R.drawable.ic_language_zip),
   IMAGE("", R.drawable.ic_file_image),
   GRADLEW("", R.drawable.ic_terminal),
@@ -71,12 +84,47 @@ enum class FileExtension(val extension: String, @DrawableRes val icon: Int) {
   class Factory {
     companion object {
 
+      private const val GRADLEW_NAME = "gradlew"
+
+      /**
+       * Pre-computed, case-insensitive lookup table for file extensions.
+       *
+       * Entries with an empty [FileExtension.extension] are intentionally excluded:
+       * they are only ever resolved via [forFile] (directory / gradlew / image),
+       * never by raw extension alone.
+       */
+      private val EXTENSION_MAP: Map<String, FileExtension> =
+          entries
+              .filter { it.extension.isNotEmpty() }
+              .associateBy { it.extension.lowercase() }
+
       /** Get [FileExtension] for the given file. */
       @JvmStatic
       fun forFile(file: File?): FileExtension {
-        return if (file?.isDirectory == true) DIRECTORY
-        else if (ImageUtils.isImage(file)) IMAGE
-        else if ("gradlew" == file?.name) GRADLEW else forExtension(file?.extension)
+        if (file == null) return UNKNOWN
+        return when {
+          file.isDirectory -> forDirectory(file.name)
+          ImageUtils.isImage(file) -> IMAGE
+          file.name.equals(GRADLEW_NAME, ignoreCase = true) -> GRADLEW
+          else -> forExtension(file.extension)
+        }
+      }
+
+      /** Resolve a directory's [FileExtension] from its folder name. */
+      private fun forDirectory(name: String): FileExtension {
+        return when (name.lowercase()) {
+          "app" -> DIR_APP
+          "src" -> DIR_SRC
+          "res" -> DIR_RES
+          "java" -> DIR_JAVA
+          "kotlin" -> DIR_KOTLIN
+          "gradle", ".gradle" -> DIR_GRADLE
+          "assets" -> DIR_ASSETS
+          "libs" -> DIR_LIBS
+          "build" -> DIR_BUILD
+          "drawable", "mipmap" -> DIR_DRAWABLE
+          else -> DIRECTORY
+        }
       }
 
       /** Get [FileExtension] for the given extension. */
@@ -87,14 +135,7 @@ enum class FileExtension(val extension: String, @DrawableRes val icon: Int) {
         if (extension.isNullOrEmpty()) {
           return UNKNOWN
         }
-
-        for (value in entries) {
-          if (value.extension == extension) {
-            return value
-          }
-        }
-
-        return UNKNOWN
+        return EXTENSION_MAP[extension.lowercase()] ?: UNKNOWN
       }
     }
   }
