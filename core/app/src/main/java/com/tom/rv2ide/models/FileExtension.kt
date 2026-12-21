@@ -34,6 +34,18 @@ enum class FileExtension(val extension: String, @DrawableRes val icon: Int) {
   CSS("css", R.drawable.ic_language_css),
   JS("js", R.drawable.ic_language_javascript),
   JKS("jks", R.drawable.ic_language_key),
+
+  // AI Model Icons 
+  BIN("bin", R.drawable.ic_language_scan),
+  TFLITE("tflite", R.drawable.ic_language_network),
+  ONNX("onnx", R.drawable.ic_language_network),
+  PT("pt", R.drawable.ic_language_network),
+  PTL("ptl", R.drawable.ic_language_network),
+  GGUF("gguf", R.drawable.ic_language_network),
+  TASK("task", R.drawable.ic_language_network),
+  PARAM("param", R.drawable.ic_language_network),
+
+  
   JAVA("java", R.drawable.ic_language_java),
   JAR("jar", R.drawable.ic_language_java),
   KT("kt", R.drawable.ic_language_kotlin),
