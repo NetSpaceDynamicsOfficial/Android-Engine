@@ -61,7 +61,7 @@ enum class FileExtension(val extension: String, @DrawableRes val icon: Int) {
   H("h", R.drawable.ic_language_cpp),
   BAT("bat", R.drawable.ic_terminal),
   DIRECTORY("", R.drawable.ic_folder),
-  DIRECTORY("app", R.drawable.ic_language_android),
+  APP_DIRECTORY("", R.drawable.ic_language_android),
   ZIP("zip", R.drawable.ic_language_zip),
   IMAGE("", R.drawable.ic_file_image),
   GRADLEW("", R.drawable.ic_terminal),
