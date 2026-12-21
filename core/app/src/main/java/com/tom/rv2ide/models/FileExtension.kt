@@ -32,7 +32,7 @@ enum class FileExtension(val extension: String, @DrawableRes val icon: Int) {
 
   HTML("html", R.drawable.ic_language_html),
   CSS("css", R.drawable.ic_language_css),
-  JAVASCRIPT("javascript", R.drawable.ic_language_javascript),
+  JS("js", R.drawable.ic_language_javascript),
   JKS("jks", R.drawable.ic_language_key),
   JAVA("java", R.drawable.ic_language_java),
   JAR("jar", R.drawable.ic_language_java),
