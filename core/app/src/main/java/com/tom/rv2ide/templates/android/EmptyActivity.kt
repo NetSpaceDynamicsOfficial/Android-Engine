@@ -38,7 +38,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
 /*
- * @author Mohammed-baqer-null @ https://github.com/Mohammed-baqer-null
+ * @author Neeraj-OS-Developer
  */
 
 class EmptyActivity : Template {
