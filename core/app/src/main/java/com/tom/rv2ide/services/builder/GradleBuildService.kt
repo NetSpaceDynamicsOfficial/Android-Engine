@@ -141,6 +141,10 @@ class GradleBuildService :
   /**
    * Path to the generated init-script for the *current* build. Replaces the previous
    * `System.setProperty` handshake, which was not thread-safe.
+   *
+   * NOTE: Logger injection has been temporarily disabled (see `getBuildArguments` /
+   * `executeTasks`). This field remains declared so that existing reset paths
+   * (`performBuildTasks`, `executeTasks` else-branch) continue to work unchanged.
    */
   @Volatile private var currentBuildInitScript: File? = null
 
@@ -340,57 +344,57 @@ class GradleBuildService :
     return binder
   }
 
-  /** Creates a Gradle init script that injects the logger plugin into user projects. */
-  private fun createLoggerInitScript(): File {
-    val initScript = File(Environment.TMP_DIR, "ide-logger-init.gradle")
-    initScript.writeText(
-        """
-          allprojects {
-              afterEvaluate {
-                  if (plugins.hasPlugin('com.android.application') || 
-                      plugins.hasPlugin('com.android.library')) {
-                      
-                      android {
-                          compileOptions {
-                              coreLibraryDesugaringEnabled = true
-                          }
-                      }
-                      
-                      dependencies {
-                          implementation files('${getLoggerRuntimeAar().absolutePath}')
-                          coreLibraryDesugaring 'com.android.tools:desugar_jdk_libs:2.0.4'
-                      }
-                  }
-              }
-          }
-      """
-            .trimIndent())
-    return initScript
-  }
-
-  /** Gets or creates the logger plugin directory. */
-  private fun getLoggerPluginDir(): File {
-    val dir = File(Environment.HOME, "plugins/logger")
-    if (!dir.exists()) {
-      dir.mkdirs()
-    }
-    return dir
-  }
-
-  /** Extracts and returns the logger runtime AAR file. */
-  private fun getLoggerRuntimeAar(): File {
-    val aar = File(getLoggerPluginDir(), "logger-runtime.aar")
-    if (!aar.exists()) {
-      // Extract from assets
-      if (!ResourceUtils.copyFileFromAssets(
-          ToolsManager.getCommonAsset("logger-runtime.aar"),
-          aar.absolutePath,
-      )) {
-        log.error("Failed to extract logger-runtime.aar from assets")
-      }
-    }
-    return aar
-  }
+  //  /** Creates a Gradle init script that injects the logger plugin into user projects. */
+  //  private fun createLoggerInitScript(): File {
+  //    val initScript = File(Environment.TMP_DIR, "ide-logger-init.gradle")
+  //    initScript.writeText(
+  //        """
+  //          allprojects {
+  //              afterEvaluate {
+  //                  if (plugins.hasPlugin('com.android.application') ||
+  //                      plugins.hasPlugin('com.android.library')) {
+  //
+  //                      android {
+  //                          compileOptions {
+  //                              coreLibraryDesugaringEnabled = true
+  //                          }
+  //                      }
+  //
+  //                      dependencies {
+  //                          implementation files('${getLoggerRuntimeAar().absolutePath}')
+  //                          coreLibraryDesugaring 'com.android.tools:desugar_jdk_libs:2.0.4'
+  //                      }
+  //                  }
+  //              }
+  //          }
+  //      """
+  //            .trimIndent())
+  //    return initScript
+  //  }
+  //
+  //  /** Gets or creates the logger plugin directory. */
+  //  private fun getLoggerPluginDir(): File {
+  //    val dir = File(Environment.HOME, "plugins/logger")
+  //    if (!dir.exists()) {
+  //      dir.mkdirs()
+  //    }
+  //    return dir
+  //  }
+  //
+  //  /** Extracts and returns the logger runtime AAR file. */
+  //  private fun getLoggerRuntimeAar(): File {
+  //    val aar = File(getLoggerPluginDir(), "logger-runtime.aar")
+  //    if (!aar.exists()) {
+  //      // Extract from assets
+  //      if (!ResourceUtils.copyFileFromAssets(
+  //          ToolsManager.getCommonAsset("logger-runtime.aar"),
+  //          aar.absolutePath,
+  //      )) {
+  //        log.error("Failed to extract logger-runtime.aar from assets")
+  //      }
+  //    }
+  //    return aar
+  //  }
 
   /** Check if tasks include debug builds (not release-only). */
   private fun isDebugBuild(tasks: List<String>): Boolean {
@@ -410,13 +414,13 @@ class GradleBuildService :
     return hasDebugTask || !hasOnlyRelease
   }
 
-  /**
-   * Inject logger by staging the init-script path for the current build. This is consumed by
-   * [getBuildArguments] and cleared once the build has been dispatched.
-   */
-  private fun injectLoggerForCurrentBuild() {
-    currentBuildInitScript = createLoggerInitScript()
-  }
+  //  /**
+  //   * Inject logger by staging the init-script path for the current build. This is consumed by
+  //   * [getBuildArguments] and cleared once the build has been dispatched.
+  //   */
+  //  private fun injectLoggerForCurrentBuild() {
+  //    currentBuildInitScript = createLoggerInitScript()
+  //  }
 
   override fun onListenerStarted(
       server: IToolingApiServer,
@@ -521,16 +525,21 @@ class GradleBuildService :
   override fun getBuildArguments(): CompletableFuture<List<String>> {
     val extraArgs = ArrayList<String>()
 
-    if (DevOpsPreferences.logsenderEnabled) {
-      // Use a plain volatile field instead of a System property — no cross-build stomping.
-      val initScript =
-          currentBuildInitScript
-              ?: createLoggerInitScript().also { currentBuildInitScript = it }
-      if (!isReleaseVariant) {
-        extraArgs.add("--init-script")
-        extraArgs.add(initScript.absolutePath)
-      }
-    }
+    // Logger injection has been temporarily disabled — the previous block created/attached
+    // `ide-logger-init.gradle` via `--init-script` and required `logger-runtime.aar` to be
+    // extracted from assets. If that AAR is missing, Gradle sync fails. Commented out until
+    // the asset is guaranteed to be present.
+    //
+    // if (DevOpsPreferences.logsenderEnabled) {
+    //   // Use a plain volatile field instead of a System property — no cross-build stomping.
+    //   val initScript =
+    //       currentBuildInitScript
+    //           ?: createLoggerInitScript().also { currentBuildInitScript = it }
+    //   if (!isReleaseVariant) {
+    //     extraArgs.add("--init-script")
+    //     extraArgs.add(initScript.absolutePath)
+    //   }
+    // }
 
     // Override AAPT2 binary
     extraArgs.add("-Pandroid.aapt2FromMavenOverride=" + Environment.AAPT2.absolutePath)
@@ -668,7 +677,8 @@ class GradleBuildService :
       if (isDebugBuild(tasksList)) {
         log.info("Debug build detected, injecting logger plugin")
         isReleaseVariant = false
-        injectLoggerForCurrentBuild()
+        // Logger injection has been temporarily disabled — requires `logger-runtime.aar`.
+        // injectLoggerForCurrentBuild()
       } else {
         log.info("Release build detected, skipping logger injection")
         isReleaseVariant = true
