@@ -672,9 +672,19 @@ constructor(
 
     // 3 -> Check if we have ANTLR4 lexer-based languages for this file,
     //      return the language if we do, otherwise return an empty language
+    val extension = FileUtils.getFileExtension(file).lowercase()
     val lang =
-        when (FileUtils.getFileExtension(file)) {
+        when (extension) {
           "gradle" -> GroovyLanguage()
+          "html", "htm",
+          "css", "scss",
+          "js", "mjs", "cjs",
+          "php",
+          "py",
+          "json",
+          "md",
+          "sh", "bash",
+          "groovy" -> SimpleSyntaxLanguage(extension)
           // "c", "h", "cc", "cpp", "cxx" -> CppLanguage()
           else -> EmptyLanguage()
         }
