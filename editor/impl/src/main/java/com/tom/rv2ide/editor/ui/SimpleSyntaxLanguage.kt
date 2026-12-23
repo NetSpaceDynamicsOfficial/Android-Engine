@@ -18,222 +18,159 @@
 package com.tom.rv2ide.editor.ui
 
 import android.os.Bundle
-import io.github.rosemoe.sora.lang.Language
+import io.github.rosemoe.sora.lang.EmptyLanguage
 import io.github.rosemoe.sora.lang.analysis.AnalyzeManager
-import io.github.rosemoe.sora.lang.analysis.AnalyzeReceiver
-import io.github.rosemoe.sora.lang.analysis.AnalyzerResult
-import io.github.rosemoe.sora.lang.styling.LineSpans
+import io.github.rosemoe.sora.lang.analysis.StyleReceiver
 import io.github.rosemoe.sora.lang.styling.Span
+import io.github.rosemoe.sora.lang.styling.Spans
 import io.github.rosemoe.sora.lang.styling.Styles
 import io.github.rosemoe.sora.lang.styling.TextStyle
-import io.github.rosemoe.sora.text.Content
-import io.github.rosemoe.sora.text.TextModel
+import io.github.rosemoe.sora.lang.util.BaseAnalyzeManager
+import io.github.rosemoe.sora.text.CharPosition
+import io.github.rosemoe.sora.text.ContentReference
 import io.github.rosemoe.sora.widget.schemes.EditorColorScheme
 import java.util.regex.Pattern
 
 /**
- * A lightweight, regex-based [Language] implementation for the IDE. It performs single-line syntax
- * highlighting for a handful of common web / scripting / markup file types using only Sora Editor's
- * built-in APIs ([AnalyzeManager], [Styles], [EditorColorScheme]).
+ * हल्का, regex-आधारित [io.github.rosemoe.sora.lang.Language] implementation.
  *
- * This language is intentionally simple: it does not handle multi-line strings/comments and it
- * re-analyzes the full document on every [AnalyzeManager.analyze] call. It is meant as a fallback
- * for file types that do not (yet) have a TreeSitter grammar.
+ * यह single-line syntax highlighting करता है और Sora Editor के केवल built-in APIs
+ * ([AnalyzeManager], [Styles], [EditorColorScheme]) का इस्तेमाल करता है।
+ * कोई external dependency या TextMate नहीं।
  *
- * @param extension The lowercase file extension this language was created for.
+ * @param extension lowercase file extension (जैसे `"html"`, `"py"`, `"json"`)
  */
-class SimpleSyntaxLanguage(extension: String) : Language {
+class SimpleSyntaxLanguage(extension: String) : EmptyLanguage() {
 
-  private val extension: String = extension.lowercase()
-  private val analyzeManager = SimpleAnalyzeManager(this.extension)
+  private val analyzeManager = SimpleAnalyzeManager(extension.lowercase())
 
   override fun getAnalyzeManager(): AnalyzeManager = analyzeManager
 
-  override fun getInterruptLength(): Int = 2000
-
-  override fun destroy() = analyzeManager.destroy()
+  override fun destroy() {
+    analyzeManager.destroy()
+    super.destroy()
+  }
 
   override fun useTab(): Boolean = true
-
-  override fun format(content: Content, text: TextModel) {
-    // No-op: we don't reformat code from this language.
-  }
 }
 
-/** Logical color buckets resolved against the active [EditorColorScheme] at span-build time. */
+/** Logical color buckets — इन्हें बाद में [EditorColorScheme] के color IDs पर map किया जाता है. */
 private enum class ColorKind { KEYWORD, STRING, COMMENT, LITERAL, FUNCTION }
 
-/** One compiled regex rule mapped to a logical [ColorKind]. */
+/** एक compiled regex rule → [ColorKind]. */
 private class Rule(
     val pattern: Pattern,
     val colorKind: ColorKind,
-    val group: Int = 0,
 )
 
-/** Minimal [AnalyzerResult] backed by a [Styles] instance. */
-private class SimpleAnalyzerResult(
-    private val styles: Styles,
-    private val lineCount: Int,
-) : AnalyzerResult {
-
-  override fun destroy() {
-    // Nothing to release — Styles/spans are GC-managed.
-  }
-
-  override fun getStyles(): Styles = styles
-
-  override fun getLineCount(): Int = lineCount
-}
-
 /**
- * Simple [AnalyzeManager] that tokenizes each line with a set of compiled [Pattern]s and emits
- * [Span]s into a [LineSpans]. Rules are compiled once per analyzer instance (i.e. once per editor).
+ * सरल [AnalyzeManager] — हर line को regex rules से tokenize करता है और [Span]s बनाकर
+ * [StyleReceiver] को भेजता है. [BaseAnalyzeManager] से सभी boilerplate methods मिल जाते हैं.
  */
-private class SimpleAnalyzeManager(private val extension: String) : AnalyzeManager {
-
-  private var receiver: AnalyzeReceiver? = null
-  @Volatile private var colorScheme: EditorColorScheme? = null
-  @Volatile private var destroyed = false
-  private var currentResult: SimpleAnalyzerResult? = null
-  private var lastContent: CharSequence? = null
+private class SimpleAnalyzeManager(private val extension: String) : BaseAnalyzeManager() {
 
   private val rules: List<Rule> = rulesByExtension()
 
-  override fun setReceiver(receiver: AnalyzeReceiver?) {
-    this.receiver = receiver
-  }
-
-  override fun analyze(content: CharSequence, extraArguments: Bundle?) {
-    if (destroyed) return
-    lastContent = content
-
-    val styles = buildStyles(content)
-    val lineCount = countLines(content)
-    val result = SimpleAnalyzerResult(styles, lineCount)
-    currentResult?.destroy()
-    currentResult = result
-    receiver?.onAnalyzeDone(result)
-  }
-
+  /** Analysis हमेशा [reset] में होती है, इसलिए [rerun] no-op है. */
   override fun rerun() {
-    lastContent?.let { analyze(it, null) }
+    // no-op
   }
 
-  override fun destroy() {
-    destroyed = true
-    receiver = null
-    colorScheme = null
-    currentResult?.destroy()
-    currentResult = null
-    lastContent = null
+  override fun insert(
+      start: CharPosition,
+      end: CharPosition,
+      insertedContent: CharSequence,
+  ) {
+    // no-op — next reset पर पूरा re-analyze होगा
   }
 
-  override fun isDestroyed(): Boolean = destroyed
-
-  override fun setTheme(colors: EditorColorScheme?) {
-    this.colorScheme = colors
+  override fun delete(
+      start: CharPosition,
+      end: CharPosition,
+      deletedContent: CharSequence,
+  ) {
+    // no-op — next reset पर पूरा re-analyze होगा
   }
 
-  override fun getAnalyzeResult(): AnalyzerResult? = currentResult
+  override fun reset(content: ContentReference, extraArguments: Bundle) {
+    super.reset(content, extraArguments)
+    val receiver = getReceiver() ?: return
+    receiver.setStyles(this, buildStyles(content))
+  }
 
   // ---------------------------------------------------------------------------------------------
   // Highlighting
   // ---------------------------------------------------------------------------------------------
 
-  private fun buildStyles(content: CharSequence): Styles {
-    val spans = LineSpans(1024)
+  private fun buildStyles(content: ContentReference): Styles {
+    val text = content.toString()
+    val lines = text.split('\n')
+    val spansByLine = ArrayList<List<Span>>(lines.size)
 
-    var lineStart = 0
-    var line = 0
-    val total = content.length
+    for (lineText in lines) {
+      spansByLine.add(computeSpansForLine(lineText))
+    }
 
-    while (lineStart <= total) {
-      val lineEnd = content.indexOf('\n', lineStart).let { if (it == -1) total else it }
-      val lineText = content.subSequence(lineStart, lineEnd)
+    return Styles(SimpleSpans(spansByLine))
+  }
 
-      if (rules.isNotEmpty() && lineText.isNotEmpty()) {
-        val matches = ArrayList<Triple<Int, Int, ColorKind>>()
+  private fun computeSpansForLine(lineText: String): List<Span> {
+    if (lineText.isEmpty() || rules.isEmpty()) {
+      return defaultSpan()
+    }
 
-        for (rule in rules) {
-          val matcher = rule.pattern.matcher(lineText)
-          while (matcher.find()) {
-            val group = if (rule.group <= matcher.groupCount()) rule.group else 0
-            val start = matcher.start(group)
-            val end = matcher.end(group)
-            if (start >= 0 && end > start) {
-              matches.add(Triple(start, end, rule.colorKind))
-            }
-          }
-        }
-
-        if (matches.isNotEmpty()) {
-          // Priority: earliest start first, then longest match first.
-          matches.sortWith(
-              compareBy<Triple<Int, Int, ColorKind>> { it.first }
-                  .thenByDescending { it.second - it.first })
-
-          var lastEnd = 0
-          for ((start, end, kind) in matches) {
-            if (start < lastEnd) continue // skip overlapping span
-            val color = resolveColor(kind)
-            val span = Span.obtain(start, end - start, TextStyle.makeStyle(color))
-            spans.add(line, span)
-            lastEnd = end
-          }
+    val matches = ArrayList<Match>()
+    for (rule in rules) {
+      val matcher = rule.pattern.matcher(lineText)
+      while (matcher.find()) {
+        val start = matcher.start()
+        val end = matcher.end()
+        if (start >= 0 && end > start) {
+          matches.add(Match(start, end, rule.colorKind))
         }
       }
-
-      line++
-      lineStart = lineEnd + 1
     }
 
-    spans.setLineCount(line)
-
-    val styles = Styles()
-    styles.spans = spans
-    return styles
-  }
-
-  private fun resolveColor(kind: ColorKind): Int {
-    val scheme = colorScheme
-    if (scheme != null) {
-      val colorId =
-          when (kind) {
-            ColorKind.KEYWORD -> EditorColorScheme.KEYWORD
-            ColorKind.STRING -> EditorColorScheme.STRING
-            ColorKind.COMMENT -> EditorColorScheme.COMMENT
-            ColorKind.LITERAL -> EditorColorScheme.LITERAL
-            ColorKind.FUNCTION -> EditorColorScheme.KEYWORD
-          }
-      try {
-        val color = scheme.getColor(colorId)
-        if (color != 0) return color
-      } catch (_: Throwable) {
-        // fall through to fallback
-      }
+    if (matches.isEmpty()) {
+      return defaultSpan()
     }
-    return fallbackColor(kind)
-  }
 
-  private fun fallbackColor(kind: ColorKind): Int =
-      when (kind) {
-        ColorKind.KEYWORD -> 0xFFCC7832.toInt()
-        ColorKind.STRING -> 0xFF6A8759.toInt()
-        ColorKind.COMMENT -> 0xFF808080.toInt()
-        ColorKind.LITERAL -> 0xFF6897BB.toInt()
-        ColorKind.FUNCTION -> 0xFFFFC66D.toInt()
-      }
+    // पहले column से, फिर लंबे match से — sorting
+    matches.sortWith(compareBy<Match> { it.start }.thenByDescending { it.end - it.start })
 
-  private fun countLines(content: CharSequence): Int {
-    if (content.isEmpty()) return 1
-    var count = 1
-    var i = 0
-    while (i < content.length) {
-      if (content[i] == '\n') count++
-      i++
+    val spans = ArrayList<Span>(matches.size + 1)
+    var lastEnd = 0
+
+    for (m in matches) {
+      if (m.start < lastEnd) continue // overlap skip
+      spans.add(Span.obtain(m.start, styleFor(m.kind)))
+      lastEnd = m.end
     }
-    return count
+
+    // अगर पहला span column 0 पर नहीं है, तो default span जोड़ दें
+    if (spans.isEmpty() || spans[0].column != 0) {
+      spans.add(0, Span.obtain(0, TextStyle.makeStyle(EditorColorScheme.TEXT_NORMAL)))
+    }
+
+    return spans
   }
+
+  private fun defaultSpan(): List<Span> =
+      listOf(Span.obtain(0, TextStyle.makeStyle(EditorColorScheme.TEXT_NORMAL)))
+
+  private fun styleFor(kind: ColorKind): Long {
+    val colorId =
+        when (kind) {
+          ColorKind.KEYWORD -> EditorColorScheme.KEYWORD
+          ColorKind.STRING -> EditorColorScheme.LITERAL // Sora में अलग STRING constant नहीं है
+          ColorKind.COMMENT -> EditorColorScheme.COMMENT
+          ColorKind.LITERAL -> EditorColorScheme.LITERAL
+          ColorKind.FUNCTION -> EditorColorScheme.FUNCTION_NAME
+        }
+    return TextStyle.makeStyle(colorId)
+  }
+
+  private data class Match(val start: Int, val end: Int, val kind: ColorKind)
 
   // ---------------------------------------------------------------------------------------------
   // Rule tables
@@ -373,4 +310,49 @@ private class SimpleAnalyzeManager(private val extension: String) : AnalyzeManag
           Rule(Pattern.compile("\\b\\d+(\\.\\d+)?\\b"), ColorKind.LITERAL),
           Rule(Pattern.compile("\\b[a-zA-Z_][\\w]*(?=\\s*\\()"), ColorKind.FUNCTION),
       )
+}
+
+/**
+ * हल्का [Spans] implementation — हर line के लिए [Span]s की list रखता है.
+ * न [LineSpans] पर निर्भर, न [MappedSpans] पर — इसलिए हर Sora version में compile होगा.
+ */
+private class SimpleSpans(
+    private val spansByLine: List<List<Span>>,
+) : Spans {
+
+  override fun adjustOnInsert(start: CharPosition, end: CharPosition) {
+    // no-op
+  }
+
+  override fun adjustOnDelete(start: CharPosition, end: CharPosition) {
+    // no-op
+  }
+
+  override fun read(): Spans.Reader = SimpleReader(spansByLine)
+
+  override fun supportsModify(): Boolean = false
+
+  override fun modify(): Spans.Modifier? = null
+
+  override fun getLineCount(): Int = spansByLine.size
+
+  private class SimpleReader(
+      private val spansByLine: List<List<Span>>,
+  ) : Spans.Reader {
+
+    private var currentLine = 0
+
+    override fun moveToLine(line: Int) {
+      currentLine = line
+    }
+
+    override fun getSpanCount(): Int = spansFor(currentLine).size
+
+    override fun getSpanAt(index: Int): Span = spansFor(currentLine)[index]
+
+    override fun getSpansOnLine(line: Int): List<Span> = spansFor(line)
+
+    private fun spansFor(line: Int): List<Span> =
+        if (line in spansByLine.indices) spansByLine[line] else emptyList()
+  }
 }
