@@ -65,7 +65,7 @@ enum class FileExtension(val extension: String, @DrawableRes val icon: Int) {
   DIRECTORY("", R.drawable.ic_folder),
   DIR_APP("", R.drawable.ic_folder),
   DIR_SRC("", R.drawable.ic_folder),
-  DIR_RES("", R.drawable.ic_folder_code),
+  DIR_RES("", R.drawable.ic_folder),
   DIR_JAVA("", R.drawable.ic_folder),
   DIR_KOTLIN("", R.drawable.ic_folder),
   DIR_GRADLE("", R.drawable.ic_folder),
