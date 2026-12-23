@@ -46,7 +46,7 @@ enum class FileExtension(val extension: String, @DrawableRes val icon: Int) {
   PARAM("param", R.drawable.ic_language_network),
   
   JAVA("java", R.drawable.ic_language_java),
-  JAR("jar", R.drawable.ic_language_jar),
+  JAR("jar", R.drawable.ic_language_java),
   KT("kt", R.drawable.ic_language_kotlin),
   KTS("kts", R.drawable.ic_language_kts),
   XML("xml", R.drawable.ic_language_xml),
@@ -62,10 +62,10 @@ enum class FileExtension(val extension: String, @DrawableRes val icon: Int) {
 
   // Directory entries — extension is intentionally "" so forExtension() never matches them.
   // Matching is done by folder name (case-insensitive) inside Factory.forFile().
-  DIRECTORY("", R.drawable.ic_folder_max),
+  DIRECTORY("", R.drawable.ic_folder),
   DIR_APP("", R.drawable.ic_folder),
   DIR_SRC("", R.drawable.ic_folder),
-  DIR_RES("", R.drawable.ic_language_res_folder),
+  DIR_RES("", R.drawable.ic_folder_code),
   DIR_JAVA("", R.drawable.ic_folder),
   DIR_KOTLIN("", R.drawable.ic_folder),
   DIR_GRADLE("", R.drawable.ic_folder),
